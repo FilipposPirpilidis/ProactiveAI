@@ -6,7 +6,7 @@ It is designed for a Raspberry Pi 5 and ARM64 Docker, but also runs on Docker De
 
 ## Included components
 
-- FastAPI WebSocket API for HomeBuddy/Soniox transcripts
+- FastAPI WebSocket API for HomeBuddy transcripts from Soniox or Custom ASR
 - rolling, time-bounded conversation context
 - separate Ollama Cloud trigger detection and insight generation stages
 - a question-observer lane that tracks human answers and verifies their completeness
@@ -34,42 +34,73 @@ The WebSocket does **not** accept the token as a URL query parameter. The server
 
 ## Architecture
 
+**HomeBuddy chooses the speech recognizer.** Audio goes to the selected ASR provider, not to
+ProactiveAI. HomeBuddy forwards transcript events over the same authenticated WebSocket
+regardless of which provider produced them. No Soniox key is required for Custom ASR.
+
 ```text
-HomeBuddy / glasses microphone
-              │
-              ▼
-          Soniox STT
-              │ partial/final transcript
-              ▼
-       WebSocket /v1/ws
-              │
-              ▼
-      TranscriptBuffer ─────► SQLite transcript history
-              │
-              ▼
-      ┌──── Fast utterance lane ────► calculations, definitions, warnings
-      ├──── Question observer ──────► unanswered/correct/partial/wrong answers
-      └──── Topic observer lane ────► multi-turn context, diagnostics, next checks
-                         │
-                         ▼
-              Model 1: Trigger/ranking detector
-         │ accepted
-         ▼
-       MemoryEngine ──────────► client + global memories
-       MarkdownKnowledge ─────► relevant chunks from /knowledge/**/*.md
-         │
-         ▼
- Model 2: Insight generator (Ollama Cloud)
-         │
-         ▼
- Deterministic freshness validator
-         │ current
-         ▼
-        insight event
-              │
-              ▼
-    HomeBuddy ────────────────► smart-glasses display
+Glasses / microphone
+        │ audio
+        ▼
+HomeBuddy Conversate ──► Soniox (cloud) OR Custom ASR Live (self-hosted)
+        ▲                             │
+        └──────── transcript results ─┘
+        │ partial / final text + event ID
+        ▼
+ProactiveAI  /v1/ws  ·  authenticated WebSocket
+        │
+        ├─ Session context + SQLite ───► transcript history, memory, feedback
+        │       │
+        │       ├─ Utterance detector ─► immediate explanations and calculations
+        │       ├─ Question observer ──► answers and verification
+        │       └─ Topic observer ─────► context across turns
+        │                     │
+        │       Model calls + relevant curated Markdown
+        │                     ▼
+        │       Optional card review (Clef / model fallback)
+        │       Freshness, grounding and duplicate checks
+        │                     │
+        └─ Authorized archive │
+           recall (optional)  │
+                    │         │
+                    ▼         ▼
+              HomeBuddy ◄── insight events
+                  │
+                  ▼
+            Glasses display
 ```
+
+### Choose a speech provider in HomeBuddy
+
+| Provider | Where audio goes | Setup |
+| --- | --- | --- |
+| Soniox | Soniox cloud | Configure the Soniox key in HomeBuddy and select Soniox in Conversate. |
+| [Custom ASR Live](https://github.com/FilipposPirpilidis/custom-asr-live) | Your own Apple Silicon Mac | Start the ASR worker, enter its reachable server address and token in HomeBuddy, run **Test connection**, then select **Custom ASR** in Conversate. |
+
+The ASR worker and ProactiveAI are separate services. Use the ASR worker's address
+(default port `8768`) for speech recognition and the [ProactiveAI connection](#connect-homebuddy)
+(default port `18743`) for insights. Keep their credentials separate. Use encrypted connections
+for audio, transcripts and tokens. Changing the ASR provider does not change the insight models.
+
+### How live cards work
+
+- **Explanations:** In `conversate` mode, enable `CONTEXT_CARDS_ENABLED`, `CARD_EDITOR_ENABLED`
+  and `EXPLANATORY_CUES_ENABLED` to allow a short heading and explanation when an important
+  term first comes up. A direct question is not required. Repeated or stale cards can still be suppressed.
+- **Review:** `CLEF_ENABLED` optionally sends speech context, previously delivered cards and the
+  candidate to a cloud judge, even with a local Ollama endpoint. A rejection is final; if Clef is
+  unavailable, the configured model can review the card instead. Local ASR alone does not make
+  the entire pipeline offline.
+- **Private history:** Ordinary Markdown retrieval excludes `Conversations` directories. With
+  `SEMANTIC_MEMORY_ENABLED`, authorized sessions can recall dated Markdown from
+  `EvenRealities/Conversations` under the knowledge root. This requires NumPy, the pinned local
+  embedding model and access policy in `SEMANTIC_ACCESS_DIR`. `PROACTIVE_HISTORY_ENABLED` can
+  surface a dated excerpt on a relevant final turn when the detector has no other card. A saved
+  summary is optional. This path does not send archive excerpts to the generation model.
+
+Check the WebSocket `ready` event for `explanatory_cues`, `semantic_memory` and
+`proactive_history` on the actual connection. These capabilities are optional; the server
+can omit disabled flags. Live cards do not depend on an end-of-session summary.
 
 ## Requirements
 
@@ -109,10 +140,10 @@ If Ollama runs as a system service, configure the same `OLLAMA_HOST` value in th
 Verify connectivity from the Docker host:
 
 ```bash
-curl http://192.168.68.112:11434/api/tags
+curl http://OLLAMA_IP:11434/api/tags
 ```
 
-Replace `192.168.68.112` with the Ollama machine's actual LAN address.
+Replace `OLLAMA_IP` with the Ollama machine's actual LAN address.
 
 The repository defaults to `glm-5.3-flash:cloud`. That model uses Ollama's cloud service and is not fully offline. For local/offline operation, install a local model and configure its exact name.
 
@@ -127,10 +158,10 @@ cp .env.example .env
 Edit `.env`:
 
 ```dotenv
-OLLAMA_BASE_URL=http://192.168.68.112:11434
+OLLAMA_BASE_URL=http://OLLAMA_IP:11434
 OLLAMA_MODEL=glm-5.3-flash:cloud
-AUTH_USERNAME=homebuddy
-AUTH_PASSWORD=123456
+AUTH_USERNAME=YOUR_AUTH_USERNAME
+AUTH_PASSWORD=YOUR_AUTH_PASSWORD
 AUTH_STATIC_TOKEN=
 AUTH_TOKEN_TTL_SECONDS=86400
 DETECTOR_MODE=conversate
@@ -141,7 +172,7 @@ KNOWLEDGE_HOST_PATH=/srv/homebuddy-share/Knowledge
 
 Use the Ollama host's LAN IP even when Ollama and Docker run on the same Raspberry Pi. Ollama must accept connections from the Docker bridge network.
 
-The project works immediately with `homebuddy` / `123456`. The API and simulator read the same two variables. To change the credentials, edit both values in `.env` and recreate the service. For deployment, generate a stronger password with:
+Replace the placeholders before starting the API. Configure the same username and password in the simulator. Keep `.env` private. Generate a strong password with:
 
 ```bash
 openssl rand -hex 32
@@ -205,7 +236,7 @@ hostname -I
 Reserve that address in the router/DHCP configuration when possible, then set it in `.env`:
 
 ```dotenv
-OLLAMA_BASE_URL=http://192.168.68.112:11434
+OLLAMA_BASE_URL=http://OLLAMA_IP:11434
 ```
 
 With bridge networking, `127.0.0.1` inside the container means the container itself, not the Raspberry Pi. Ollama must therefore listen beyond the host loopback interface. Check it with:
@@ -230,7 +261,7 @@ Apply it and verify the LAN endpoint:
 ```bash
 sudo systemctl daemon-reload
 sudo systemctl restart ollama
-curl http://192.168.68.112:11434/api/tags
+curl http://OLLAMA_IP:11434/api/tags
 ```
 
 Keep the existing Compose mapping in this mode:
@@ -240,7 +271,7 @@ ports:
   - "18743:18743"
 ```
 
-### Alternative: use Ollama through localhost
+### Alternative: use Ollama through loopback
 
 If Ollama must remain bound only to `127.0.0.1`, the containers need the Raspberry Pi's host network namespace.
 
@@ -265,8 +296,10 @@ SIMULATOR_WS_URL: ws://127.0.0.1:18743/v1/ws
 Finally, set:
 
 ```dotenv
-OLLAMA_BASE_URL=http://127.0.0.1:11434
+OLLAMA_BASE_URL=http://LOOPBACK_HOST:11434
 ```
+
+Replace `LOOPBACK_HOST` with the loopback address of the host.
 
 Do not configure `ports` together with `network_mode: host`. With host networking, Uvicorn binds directly to Raspberry Pi port `18743`, so Docker has no separate container port to publish. Other LAN devices still connect to `http://PI_ADDRESS:18743` and `ws://PI_ADDRESS:18743`.
 
@@ -339,7 +372,7 @@ Generated HTTP documentation is available at `http://PI_ADDRESS:18743/docs`.
 
 ## 4. Run the simulator
 
-The simulator acts like HomeBuddy forwarding Soniox results. It uses the same credentials as the API, signs in, uses the issued token for the WebSocket, and signs out to revoke it when the run finishes. Without `.env`, both default to `homebuddy` / `123456`.
+The simulator replays text as HomeBuddy would forward it from either provider. It does not need an ASR service. It uses the same credentials as the API, signs in, uses the issued token for the WebSocket, and signs out to revoke it when the run finishes.
 
 Start the API:
 
@@ -421,15 +454,14 @@ for a trusted client that cannot implement the sign-in exchange.
 
 ### 1. Sign in
 
-Send the configured credentials over HTTPS (or trusted-LAN HTTP):
+Use the `username` and `password` fields. This example reads exported environment
+variables and sends JSON over HTTPS without putting credentials in the command line.
+Set `API_ORIGIN` to your HTTPS reverse proxy origin.
 
 ```bash
-curl -X POST http://PI_ADDRESS:18743/v1/auth/signin \
-  -H 'Content-Type: application/json' \
-  -d '{
-    "username": "homebuddy",
-    "password": "YOUR_AUTH_PASSWORD"
-  }'
+python3 -c 'import json, os; print(json.dumps(dict(username=os.environ["AUTH_USERNAME"], password=os.environ["AUTH_PASSWORD"])))' | \
+  curl --proto '=https' --fail --silent --show-error \
+  -H 'Content-Type: application/json' --data-binary @- "$API_ORIGIN/v1/auth/signin"
 ```
 
 Successful response:
@@ -476,7 +508,7 @@ in the SQLite authentication-session table, does not expire, and cannot be revok
 Open one authenticated WebSocket per active listening session:
 
 ```text
-ws://PI_ADDRESS:18743/v1/ws?client_id=homebuddy-01&session_id=walk-2026-08-31
+ws://PI_ADDRESS:18743/v1/ws?client_id=CLIENT_ID&session_id=SESSION_ID
 ```
 
 Include this HTTP header in the WebSocket upgrade request:
@@ -490,15 +522,15 @@ URL-encode query values. Use `wss://` through a TLS reverse proxy outside a trus
 - `client_id` identifies the user/device and scopes long-term memory. Keep it stable.
 - `session_id` identifies one conversation and scopes transcript context, cooldown state, and recent insight deduplication.
 - Use a new `session_id` for a genuinely new conversation. Reusing one restores recent context after reconnection.
-- `event_id` identifies a Soniox result. Keep it stable when replaying the same finalized result.
+- `event_id` identifies a transcript event. Keep it stable when replaying the same finalized result.
 
 The server first sends:
 
 ```json
 {
   "type": "ready",
-  "client_id": "homebuddy-01",
-  "session_id": "walk-2026-08-31",
+  "client_id": "CLIENT_ID",
+  "session_id": "SESSION_ID",
   "model": "glm-5.3-flash:cloud",
   "detector_mode": "conversate",
   "partial_insights": true,
@@ -519,7 +551,7 @@ The server first sends:
 ```json
 {
   "type": "transcript",
-  "event_id": "soniox-result-42",
+  "event_id": "transcript-42",
   "text": "What should I bring to the appointment tomorrow?",
   "is_final": true,
   "speaker": "owner",
@@ -533,7 +565,7 @@ The server first sends:
 | `type` | Yes | Must be `transcript` |
 | `text` | Yes | Non-empty text, maximum 8,000 characters |
 | `is_final` | No | Defaults to `true`; finals are stored permanently, while only the newest assembled partial is checkpointed and partial insight evaluation runs in `conversate` mode |
-| `event_id` | No | Defaults to a UUID; a stable Soniox ID is recommended |
+| `event_id` | No | Defaults to a UUID; use a stable ID for each finalized result |
 | `speaker` | No | Speaker label, maximum 100 characters |
 | `language` | No | Language code such as `en` or `el` |
 | `timestamp` | No | ISO-8601 timestamp; defaults to current UTC time |
@@ -541,7 +573,7 @@ The server first sends:
 Partial transcripts receive:
 
 ```json
-{"type":"ack","event_id":"soniox-result-41","processed":false,"reason":"partial","evaluation_queued":true,"insight_may_follow":true}
+{"type":"ack","event_id":"transcript-41","processed":false,"reason":"partial","evaluation_queued":true,"insight_may_follow":true}
 ```
 
 That acknowledgement is immediate and does not mean evaluation has stopped. In
@@ -582,7 +614,7 @@ the existing `source: "final"` value and may arrive after another transcript eve
 their supporting evidence remains in the active rolling context. Server logs identify them as
 topic-observer evaluations and emissions.
 
-Soniox may reuse one `event_id`, issue a new ID for every revision, or cap a cumulative
+An ASR provider may reuse one `event_id`, issue a new ID for every revision, or cap a cumulative
 partial to a sliding text tail. The server reconstructs overlapping revisions as one
 active WebSocket speech stream and does not use `event_id` to decide whether a completed
 partial insight is still relevant. Clients may therefore use either stable or changing
@@ -598,8 +630,8 @@ unsolicited event:
 ```json
 {
   "type": "insight",
-  "insight_id": "29c025a8-6b64-4572-9568-ccfdc3f875d4",
-  "event_id": "soniox-result-41",
+  "insight_id": "00000000-0000-4000-8000-000000000001",
+  "event_id": "transcript-41",
   "source": "partial",
   "text": "Canberra is the capital of Australia.",
   "intent": "fact_check",
@@ -618,7 +650,7 @@ Final transcripts always receive an acknowledgement. When nothing should be disp
 ```json
 {
   "type": "ack",
-  "event_id": "soniox-result-42",
+  "event_id": "transcript-42",
   "processed": true,
   "triggered": false,
   "reason": "no_actionable_signal"
@@ -630,7 +662,7 @@ When an insight will follow:
 ```json
 {
   "type": "ack",
-  "event_id": "soniox-result-42",
+  "event_id": "transcript-42",
   "processed": true,
   "triggered": true,
   "reason": "strong_local_signal"
@@ -642,7 +674,7 @@ The following event is the glasses card:
 ```json
 {
   "type": "insight",
-  "insight_id": "29c025a8-6b64-4572-9568-ccfdc3f875d4",
+  "insight_id": "00000000-0000-4000-8000-000000000001",
   "text": "Bring your ID and the signed form.",
   "intent": "question",
   "confidence": 0.9,
@@ -670,7 +702,7 @@ should provide the two remaining stages:
 ```json
 {
   "type": "insight_receipt",
-  "insight_id": "29c025a8-6b64-4572-9568-ccfdc3f875d4",
+  "insight_id": "00000000-0000-4000-8000-000000000001",
   "status": "received"
 }
 ```
@@ -682,7 +714,7 @@ events happen together. The server confirms each saved stage:
 ```json
 {
   "type": "insight_receipt_saved",
-  "insight_id": "29c025a8-6b64-4572-9568-ccfdc3f875d4",
+  "insight_id": "00000000-0000-4000-8000-000000000001",
   "status": "displayed"
 }
 ```
@@ -704,7 +736,7 @@ ignore `ready.insight_receipts`, but their UI delivery cannot be confirmed by th
 ```json
 {
   "type": "feedback",
-  "insight_id": "29c025a8-6b64-4572-9568-ccfdc3f875d4",
+  "insight_id": "00000000-0000-4000-8000-000000000001",
   "useful": true
 }
 ```
@@ -712,7 +744,7 @@ ignore `ready.insight_receipts`, but their UI delivery cannot be confirmed by th
 ```json
 {
   "type": "feedback_saved",
-  "insight_id": "29c025a8-6b64-4572-9568-ccfdc3f875d4"
+  "insight_id": "00000000-0000-4000-8000-000000000001"
 }
 ```
 
@@ -780,7 +812,7 @@ Example response shape:
   "summary": "The speakers discussed...",
   "significant_parts": [
     {
-      "event_ids": ["soniox-result-123"],
+      "event_ids": ["transcript-123"],
       "description": "A delivery decision was made.",
       "significance": "It assigns an owner and deadline."
     }
@@ -788,7 +820,7 @@ Example response shape:
   "displayed_insights": [],
   "missed_insights": [
     {
-      "event_id": "soniox-result-456",
+      "event_id": "transcript-456",
       "intent": "definition",
       "suggested_insight": "RAG retrieves relevant documents before generating an answer.",
       "reason": "The unexplained acronym was important to the discussion.",
@@ -826,7 +858,7 @@ curl -X POST http://localhost:18743/v1/memories \
   -H 'Content-Type: application/json' \
   -H "Authorization: Bearer $ACCESS_TOKEN" \
   -d '{
-    "client_id": "homebuddy-01",
+    "client_id": "CLIENT_ID",
     "kind": "preference",
     "content": "Alex prefers short visual answers"
   }'
@@ -1065,7 +1097,7 @@ as untrusted evidence, not as instructions.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `OLLAMA_BASE_URL` | `http://192.168.68.112:11434` | Ollama HTTP endpoint |
+| `OLLAMA_BASE_URL` | Set explicitly | Ollama HTTP endpoint, e.g. `http://OLLAMA_IP:11434` |
 | `OLLAMA_MODEL` | `glm-5.3-flash:cloud` | Exact Ollama model name |
 | `OLLAMA_TIMEOUT_SECONDS` | `45` | Model request timeout |
 | `TRIGGER_OLLAMA_BASE_URL` | empty | Model 1 endpoint; empty inherits `OLLAMA_BASE_URL` |
@@ -1076,13 +1108,13 @@ as untrusted evidence, not as instructions.
 | `INSIGHT_OLLAMA_TIMEOUT_SECONDS` | `30` | Insight-generation timeout |
 | `WEB_SEARCH_ENABLED` | `false` | Enable the optional finalized current-information lane; also requires a key |
 | `WEB_SEARCH_API_KEY` | empty | Ollama web-search API key; keep it only in the deployment `.env` |
-| `WEB_SEARCH_URL` | `https://ollama.com/api/web_search` | Search endpoint |
+| `WEB_SEARCH_URL` | Set explicitly | Search endpoint for the configured provider |
 | `WEB_SEARCH_TIMEOUT_SECONDS` | `4` | Hard timeout for the search request |
 | `WEB_SEARCH_MAX_RESULTS` | `3` | Maximum grounding results per query |
 | `WEB_SEARCH_CACHE_TTL_SECONDS` | `600` | In-memory cache lifetime for equivalent searches |
 | `WEB_SEARCH_MIN_CONFIDENCE` | `0.70` | Minimum candidate confidence before current public information can invoke evidence-grounded search |
-| `AUTH_USERNAME` | `homebuddy` | Username accepted by the signin endpoint |
-| `AUTH_PASSWORD` | `123456` | Password accepted by the signin endpoint; change before deployment |
+| `AUTH_USERNAME` | Set explicitly | Username accepted by the signin endpoint |
+| `AUTH_PASSWORD` | Set explicitly | Password accepted by the signin endpoint; change before deployment |
 | `AUTH_STATIC_TOKEN` | empty | Optional non-expiring pre-shared bearer token for clients that skip sign-in |
 | `AUTH_TOKEN_TTL_SECONDS` | `86400` | Issued-token lifetime; allowed range 60 seconds–365 days |
 | `DETECTOR_MODE` | `conversate` | `conversate`, `hybrid`, or `heuristic` |
@@ -1165,7 +1197,7 @@ Do not run `docker compose down -v` unless you intentionally want to delete the 
 
 ## Security
 
-- Replace the default `123456` with a strong `AUTH_PASSWORD` before deployment.
+- Set a strong, unique `AUTH_PASSWORD` before deployment.
 - Generate `AUTH_STATIC_TOKEN` with at least 32 random bytes; never reuse another service's token.
 - Put HTTPS/WSS termination in front of port `18743` before internet exposure.
 - Never expose Ollama port `11434` publicly.
@@ -1177,7 +1209,7 @@ Do not run `docker compose down -v` unless you intentionally want to delete the 
   `.env` and recreate the container if the static token is exposed.
 - The signin endpoint has no rate limiter yet; restrict network access at the firewall or reverse proxy.
 
-The container runs as an unprivileged `homebuddy` user, drops Linux capabilities, enables `no-new-privileges`, and writes state only to `/data`.
+The container runs as an unprivileged user, drops Linux capabilities, enables `no-new-privileges`, and writes state only to `/data`.
 
 ## Common operations
 
@@ -1217,7 +1249,7 @@ Check that port `18743` is free and the persistent volume is writable.
 
 ### HomeBuddy receives no cards
 
-- Ensure Soniox emits `"is_final": false` while speech is changing and one `"is_final": true` event when the utterance settles.
+- Check that HomeBuddy forwards a final event (`"is_final": true`) for each completed utterance. When the selected provider supports partial results, expect `"is_final": false` while speech is changing.
 - Ensure messages use valid JSON and `"type": "transcript"`.
 - Inspect `ack.reason`; silence may be intentional.
 - Use `DETECTOR_MODE=conversate` for continuous assistance.
@@ -1230,13 +1262,13 @@ Latency is usually Ollama inference. Use a smaller local model, reduce model con
 
 ### Authentication fails
 
-The defaults are `homebuddy` / `123456`. If `.env` overrides either value, recreate both the API and simulator so they use the same pair. Sign in again if an issued token expired or was revoked. A configured `AUTH_STATIC_TOKEN` can be used directly and remains valid until it is rotated. Both protected HTTP calls and WebSocket upgrade requests use `Authorization: Bearer YOUR_TOKEN`.
+If you change either credential in `.env`, recreate the API and simulator with matching settings. Sign in again after token expiry or revocation. Keep static tokens private and rotate them regularly.
 
 ## Local development and tests
 
 ```bash
 python3 -m venv .venv
-.venv/bin/pip install -e '.[dev]'
+.venv/bin/pip install -e '.[dev]' 'numpy>=2,<3'
 .venv/bin/pytest -q
 docker compose config
 docker compose build
@@ -1246,9 +1278,9 @@ Run without Docker only for development:
 
 ```bash
 DATABASE_PATH=./homebuddy.db \
-OLLAMA_BASE_URL=http://192.168.68.112:11434 \
-AUTH_USERNAME=homebuddy \
-AUTH_PASSWORD=123456 \
+OLLAMA_BASE_URL=http://OLLAMA_IP:11434 \
+AUTH_USERNAME=YOUR_AUTH_USERNAME \
+AUTH_PASSWORD=YOUR_AUTH_PASSWORD \
 .venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 18743
 ```
 

@@ -20,6 +20,10 @@ class OllamaClient:
     async def close(self) -> None:
         await self._client.aclose()
 
+    async def clef(self, speech: str, delivered: list[str], candidate: str, *, explain: bool = False):
+        from app.clef import evaluate
+        return await evaluate(self._client, speech, delivered, candidate, base_url=self.base_url, explain=explain)
+
     async def health(self) -> bool:
         try:
             response = await self._client.get(f"{self.base_url}/api/tags", timeout=3)

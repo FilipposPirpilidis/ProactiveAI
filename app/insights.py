@@ -16,6 +16,8 @@ class InsightEngine:
         rules_instructions: str = "",
     ) -> None:
         self.ollama = ollama
+        self.decision_mode = False
+        self.explanatory = False
         self.target_characters = target_characters
         self.max_characters = max_characters
         self.rules_instructions = rules_instructions.strip()
@@ -95,9 +97,21 @@ LATEST UTTERANCE (answer or augment this only):
 Older/recent transcript (supporting context only; never reopen an old topic):
 {transcript}
 """
+        system = "Respond with only the text to display on the glasses."
+        if self.explanatory and detection.intent in {"definition", "mechanism", "entity_context", "context"}:
+            system += (" Use a short heading — followed by one clear explanation of the role or mechanism."
+                       " Preserve the spoken acronym. Do not correct transcription or infer case facts.")
+        if self.decision_mode and not detection.answer_verification and detection.intent in {
+            "tradeoff", "suggestion", "context", "decision", "concept_link", "technical_context",
+            "implementation_option", "risk_or_constraint", "architecture_guidance",
+        }:
+            from app.decisions import LENS, decision_anchor
+            if decision_anchor((latest_utterance or transcript) if self.explanatory else transcript,
+                               listener=self.explanatory):
+                system += "\n" + LENS
         text = await self.ollama.chat(
             [
-                {"role": "system", "content": "Respond with only the text to display on the glasses."},
+                {"role": "system", "content": system},
                 {"role": "user", "content": prompt},
             ],
             temperature=0.2,

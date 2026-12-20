@@ -1,7 +1,7 @@
 import asyncio
 import logging
 from collections import deque
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Path, Query, WebSocket, WebSocketDisconnect, status
@@ -9,6 +9,8 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, ValidationError
 
 from app.auth import AuthService
+from app.archive_memory import Archive, historical, public_source
+from app.editor import interruption, awkward
 from app.buffer import PartialTranscriptAssembler, TranscriptBuffer
 from app.calculations import calculate_spoken_expression
 from app.config import Settings, get_settings
@@ -48,8 +50,27 @@ class SignInRequest(BaseModel):
 
 
 class ServiceContainer:
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, *, context_cards: bool | None = None) -> None:
+        from app.context_cards import CardSettings
+        from app.editor import CardEditor
+
+        options = CardSettings()
+        self.proactive_history = options.proactive_history_enabled
+        self.shadow_dir = options.recall_shadow_dir
+
+        from app.glasses import GlassesObserver, STYLE
+        self.glasses = options.glasses_enabled and settings.detector_mode == "conversate"
+        self.predictive = self.glasses and options.glasses_predictive
+        if self.glasses:
+            limit = min(150, settings.insight_max_characters)
+            settings = settings.model_copy(update={
+                "insight_target_characters": min(110, limit, settings.insight_target_characters),
+                "insight_max_characters": limit,
+            })
         self.settings = settings
+        if context_cards is None:
+            context_cards = options.context_cards_enabled
+        self.context_cards = context_cards
         self.rules = ConversateRules.load(settings.conversate_rules_path)
         self.trigger_ollama = OllamaClient(
             settings.resolved_trigger_base_url,
@@ -66,6 +87,10 @@ class ServiceContainer:
             settings.memory_result_limit,
             settings.session_analysis_ttl_seconds,
         )
+        self.editor = (CardEditor(self.insight_ollama, self.memory, options.decision_cards_enabled,
+                                  clef_enabled=options.clef_enabled)
+                       if context_cards and options.card_editor_enabled else None)
+        self.archive = Archive(settings, options.semantic_access_dir) if options.semantic_memory_enabled else None
         self.knowledge = MarkdownKnowledgeBase(
             settings.knowledge_path,
             enabled=settings.knowledge_enabled,
@@ -74,6 +99,7 @@ class ServiceContainer:
             max_context_characters=settings.knowledge_max_context_characters,
             max_file_bytes=settings.knowledge_max_file_bytes,
             refresh_seconds=settings.knowledge_refresh_seconds,
+            allow_source=public_source,
         )
         self.auth = AuthService(
             self.memory,
@@ -82,6 +108,7 @@ class ServiceContainer:
             settings.auth_token_ttl_seconds,
             settings.auth_static_token,
         )
+        instructions = self.rules.instructions + ("\n" + STYLE if self.glasses else "")
         self.detector = ProactiveDetector(
             self.trigger_ollama,
             settings.detector_mode,
@@ -89,20 +116,31 @@ class ServiceContainer:
             settings.insight_cooldown_seconds,
             settings.insight_target_characters,
             settings.insight_max_characters,
-            self.rules.instructions,
+            instructions,
             self.rules.technical_term_aliases,
         )
+        self.explanatory = bool(self.editor and options.explanatory_cues_enabled
+                                and settings.detector_mode == "conversate")
+        if self.editor:
+            self.editor.explanatory = self.explanatory
+        self.detector.context_cards = context_cards
+        self.detector.editor_enabled = self.editor is not None
         self.topic_observer = TopicObserver(
             self.trigger_ollama,
-            self.rules.instructions,
+            instructions,
             self.rules.technical_term_aliases,
             settings.insight_target_characters,
             settings.insight_max_characters,
-            settings.topic_observer_max_candidates,
+            1 if context_cards else settings.topic_observer_max_candidates,
+            context_cards=context_cards,
+            editor_enabled=self.editor is not None,
         )
-        self.question_observer = QuestionObserver(
+        self.topic_observer.decision_mode = bool(self.editor and self.editor.decision_mode)
+        self.question_event_binding = options.question_event_binding or self.glasses
+        observer_type = GlassesObserver if self.glasses else QuestionObserver
+        self.question_observer = observer_type(
             self.trigger_ollama,
-            self.rules.instructions,
+            instructions,
             settings.insight_target_characters,
             settings.insight_max_characters,
         )
@@ -110,8 +148,13 @@ class ServiceContainer:
             self.insight_ollama,
             settings.insight_target_characters,
             settings.insight_max_characters,
-            self.rules.instructions,
+            instructions,
         )
+        self.insights.explanatory = self.explanatory
+        self.topic_observer.explanatory = self.explanatory
+        self.detector.explanatory = self.explanatory
+        self.insights.decision_mode = self.topic_observer.decision_mode
+        self.detector.decision_mode = self.topic_observer.decision_mode
         self.web_search = WebSearchClient(
             enabled=settings.web_search_enabled,
             api_key=settings.web_search_api_key,
@@ -124,9 +167,26 @@ class ServiceContainer:
             self.insight_ollama,
             settings.insight_max_characters,
         )
-        self.freshness = InsightFreshnessValidator(settings.insight_max_characters)
+        self.freshness = InsightFreshnessValidator(
+            settings.insight_max_characters, context_cards, explanatory=self.explanatory
+        )
         self.analysis_tasks: dict[str, asyncio.Task[None]] = {}
         self.analysis_cleanup_task: asyncio.Task[None] | None = None
+
+    def shadow_for(self, principal: str, device: str, session: str):
+        from pathlib import Path as LocalPath
+        from app.recall import Shadow
+        if not principal or principal == "static-token" or not self.shadow_dir:
+            return None
+        folder = LocalPath(self.shadow_dir)
+        if not folder.is_absolute():
+            return None
+        try:
+            if folder.resolve().is_relative_to(LocalPath(__file__).resolve().parents[1]):
+                return None
+        except (OSError, RuntimeError):
+            return None
+        return Shadow(folder, principal, device, session)
 
     def start_analysis_cleanup(self) -> None:
         self.analysis_cleanup_task = asyncio.create_task(
@@ -169,7 +229,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     logger.info("Markdown knowledge status=%s", services.knowledge.status())
     services.start_analysis_cleanup()
     app.state.services = services
-    yield
+    try:
+        yield
+    finally:
+        if services.archive:
+            await services.archive.close()
     await services.stop_analysis_cleanup()
     await services.wait_for_analysis_tasks()
     await services.memory.close()
@@ -227,6 +291,7 @@ class PartialInsightWorker:
         self._latest: tuple[int, TranscriptMessage] | None = None
         self._task: asyncio.Task[None] | None = None
         self._last_insight_snapshot = ""
+        self._last_partial_card = ""
 
     def submit(self, transcript: TranscriptMessage) -> None:
         self._revision += 1
@@ -235,6 +300,7 @@ class PartialInsightWorker:
             self._task = asyncio.create_task(self._run())
 
     def cancel_pending(self) -> None:
+        self._last_partial_card = ""
         self._revision += 1
         self._latest = None
         if self._task and not self._task.done():
@@ -277,6 +343,8 @@ class PartialInsightWorker:
     async def _evaluate(self, revision: int, transcript: TranscriptMessage) -> None:
         evaluation_started = asyncio.get_running_loop().time()
         try:
+            if self.services.editor and interruption(transcript.text):
+                return
             latest_segment = self._unseen_segment(transcript.text)
             if (
                 len(latest_segment.split())
@@ -391,7 +459,16 @@ class PartialInsightWorker:
                 transcript.language,
                 self.services.settings.insight_max_characters,
             )
+            editor = self.services.editor if not detection.answer_verification else None
+            ticket = await editor.review(
+                self.session_id, conversation, insight.text, detection.intent
+            ) if editor else None
             async with self.insight_lock:
+                if editor and not await editor.current(self.session_id, ticket):
+                    return
+                # Enforce idempotent partial delivery until this utterance ends.
+                if insight.text == self._last_partial_card:
+                    return
                 current = self._latest
                 source_is_current = bool(
                     current
@@ -451,6 +528,7 @@ class PartialInsightWorker:
                     event_id=transcript.event_id,
                     source="partial",
                 )
+                self._last_partial_card = insight.text
         except asyncio.CancelledError:
             raise
         except OllamaError:
@@ -727,8 +805,14 @@ class TopicInsightWorker:
                 self.services.settings.insight_max_characters,
             )
 
+            editor = self.services.editor
+            ticket = await editor.review(
+                self.session_id, conversation, insight.text, detection.intent
+            ) if editor else None
             accepted = False
             async with self.insight_lock:
+                if editor and not await editor.current(self.session_id, ticket):
+                    continue
                 current = self._latest
                 source_is_current = bool(
                     current
@@ -931,16 +1015,78 @@ class QuestionInsightWorker:
             maxlen=services.settings.question_observer_context_items
         )
         self._handled: deque[tuple[str, str]] = deque(maxlen=100)
+        from app.glasses import Brain
+        self.brain = Brain() if getattr(services, "glasses", False) else None
+        self.hints = deque(maxlen=self._turns.maxlen)
+        self._preview = None
+        self._preview_key = None
+        self._preview_at = float("-inf")
+        self._preview_target = None
+        self._questions: deque[tuple[float, TranscriptMessage]] = deque(
+            maxlen=self._turns.maxlen
+        )
         self._revision = 0
         self._task: asyncio.Task[None] | None = None
 
+    def cancel_preview(self):
+        if self._preview:
+            self._preview.cancel()
+        self._preview = self._preview_target = self._preview_key = None
+
+    def preview(self, partial):
+        # Speculate only on a stable, complete-looking question. Never emit here.
+        from copy import copy
+        self.cancel_preview()
+        now = asyncio.get_running_loop().time()
+        if (not self.brain or not self.services.predictive or now - self._preview_at < 3
+                or not partial.text.endswith(("?", ";")) or len(partial.text.split()) < 5
+                or calculate_spoken_expression(partial.text) is not None
+                or interruption(partial.text)):
+            return
+        ttl = self.services.settings.question_tracking_seconds
+        prior = [item for ts,item in self._turns if now - ts <= ttl]
+        items = (prior + [partial])[-self._turns.maxlen:]
+        turns = tuple(f"{i.speaker or 'unknown'}: {i.text}" for i in items)
+        hint = copy(self.brain).observe(partial.text, now)
+
+        async def predict():
+            await asyncio.sleep(.30)
+            self._preview_at = asyncio.get_running_loop().time()
+            try:
+                args = await self._arguments(turns, hint, partial.language, {"target_turn": len(turns)-1})
+                result = await self.services.question_observer.assess(turns, **args)
+                return turns, args, result
+            except Exception:
+                logger.info("Glasses preview unavailable")
+                return None
+        self._preview_key = (partial.text, partial.language, partial.speaker)
+        self._preview = asyncio.create_task(predict())
+
+    async def _arguments(self, turns, hint, language, options):
+        return dict(**options, language=language,
+            policy=self.services.settings.question_insight_policy,
+            handled_questions=tuple(original for _, original in self._handled),
+            knowledge_context=(hint + "\n" if hint else "") + self.services.knowledge.format_context(
+                await self.services.knowledge.search("\n".join(turns))))
+
     def submit(self, transcript: TranscriptMessage) -> None:
         now = asyncio.get_running_loop().time()
+        if self._preview:
+            if self._preview_target is not None or self._preview_key != (
+                transcript.text, transcript.language, transcript.speaker
+            ):
+                self.cancel_preview()
+            else:
+                self._preview_target = transcript
         self._turns.append((now, transcript))
+        if self.brain:
+            self.hints.append((transcript, self.brain.observe(transcript.text, now)))
         is_question = self.services.question_observer.is_question_candidate(
             transcript.text,
             transcript.language,
         )
+        if self._preview and not is_question:
+            self.cancel_preview()
         if is_question and calculate_spoken_expression(transcript.text) is not None:
             self._remember_handled(transcript.text)
             return
@@ -949,17 +1095,36 @@ class QuestionInsightWorker:
         # a wrong or incomplete claim can independently trigger a correction.
         if not is_question:
             return
+        if self.services.question_event_binding:
+            deadline = now + self.services.settings.question_answer_grace_seconds
+            self._questions.append((deadline, transcript))
         self._revision += 1
         if not self._task or self._task.done():
             self._task = asyncio.create_task(self._run())
 
     async def close(self) -> None:
+        if self._preview:
+            task = self._preview
+            self.cancel_preview()
+            await asyncio.gather(task, return_exceptions=True)
         if self._task and not self._task.done():
             self._task.cancel()
             await asyncio.gather(self._task, return_exceptions=True)
 
     async def _run(self) -> None:
         try:
+            if self.services.question_event_binding:
+                loop = asyncio.get_running_loop()
+                while self._questions:
+                    deadline, target = self._questions.popleft()
+                    remaining = deadline - loop.time()
+                    if remaining > 0:
+                        await asyncio.sleep(remaining)
+                    try:
+                        await self._evaluate(target)
+                    except Exception:
+                        logger.exception("Question evaluation failed")
+                return
             while True:
                 await asyncio.sleep(
                     self.services.settings.question_answer_grace_seconds
@@ -973,7 +1138,7 @@ class QuestionInsightWorker:
         except Exception:
             logger.exception("Question observer failed session=%s", self.session_id)
 
-    async def _evaluate(self) -> None:
+    async def _evaluate(self, target: TranscriptMessage | None = None) -> None:
         now = asyncio.get_running_loop().time()
         evaluation_started = now
         tracking_seconds = self.services.settings.question_tracking_seconds
@@ -983,18 +1148,41 @@ class QuestionInsightWorker:
             return
 
         snapshot = tuple(item for _, item in self._turns)
+        source_turn = None
+        options = {}
+        if self.services.question_event_binding:
+            observer = self.services.question_observer
+            if target is None:
+                target = next((item for item in reversed(snapshot)
+                               if observer.is_question_candidate(item.text, item.language)), None)
+            index = next((i for i, item in enumerate(snapshot) if item is target), None)
+            if index is None:
+                return  # Expired or evicted; never substitute a newer turn.
+            source_turn = snapshot[index]
+            options["target_turn"] = index
+            # Retain human replies, but never let a newer question steal this answer.
+            for i in range(index + 1, len(snapshot)):
+                if observer.is_question_candidate(snapshot[i].text, snapshot[i].language):
+                    snapshot = snapshot[:i]
+                    break
         turns = tuple(
             f"{item.speaker or 'unknown'}: {item.text}" for item in snapshot
         )
-        detection = await self.services.question_observer.assess(
-            turns,
-            language=snapshot[-1].language,
-            policy=self.services.settings.question_insight_policy,
-            handled_questions=tuple(original for _, original in self._handled),
-            knowledge_context=self.services.knowledge.format_context(
-                await self.services.knowledge.search("\n".join(turns))
-            ),
-        )
+        hint = next((h for item,h in self.hints if item is source_turn), "")
+        args = await self._arguments(turns, hint, snapshot[-1].language, options)
+        detection = None
+        if self._preview and self._preview_target is source_turn:
+            preview = self._preview
+            if preview.done() and not preview.cancelled():
+                cached = preview.result()
+                if (cached and cached[:2] == (turns, args) and
+                        cached[2].reason != "question_observer_unavailable" and
+                        now - self._preview_at <= 4):
+                    detection = cached[2]
+                    logger.info("Glasses preview reused")
+            self.cancel_preview()
+        if detection is None:
+            detection = await self.services.question_observer.assess(turns, **args)
         logger.info(
             "Question evaluated session=%s triggered=%s status=%s intent=%s "
             "confidence=%.2f subject=%s reason=%s",
@@ -1009,6 +1197,12 @@ class QuestionInsightWorker:
         if not detection.question_text:
             return
 
+        validator = type(self.services.question_observer) if self.brain else QuestionObserver
+        if source_turn is not None and not validator.matches_turn(
+            source_turn.text, detection.question_text
+        ):
+            logger.info("Question rejected reason=question_span_mismatch")
+            return
         fingerprint = self.services.question_observer.fingerprint(
             detection.question_text
         )
@@ -1068,7 +1262,7 @@ class QuestionInsightWorker:
             self.client_id,
             conversation,
         )
-        knowledge_context = self.services.knowledge.format_context(
+        knowledge_context = (hint + "\n" if hint else "") + self.services.knowledge.format_context(
             await self.services.knowledge.search(conversation)
         )
         try:
@@ -1112,12 +1306,15 @@ class QuestionInsightWorker:
             self.services.settings.insight_max_characters,
         )
 
+        if self.services.editor and awkward(insight.text):
+            return
         async with self.insight_lock:
             if any(previous == fingerprint for previous, _ in self._handled):
                 return
             current_time = asyncio.get_running_loop().time()
             question_still_tracked = any(
-                self.services.question_observer.fingerprint(item.text) == fingerprint
+                (item is source_turn if source_turn is not None else
+                 self.services.question_observer.fingerprint(item.text) == fingerprint)
                 and current_time - observed_at <= tracking_seconds
                 for observed_at, item in self._turns
             )
@@ -1142,7 +1339,7 @@ class QuestionInsightWorker:
                 )
                 return
 
-            event_id = next(
+            event_id = source_turn.event_id if source_turn is not None else next(
                 (
                     item.event_id
                     for item in snapshot
@@ -1415,7 +1612,8 @@ async def websocket_endpoint(
         token = _bearer_token(authorization)
     except HTTPException:
         token = ""
-    if not token or not await services.auth.validate(token):
+    principal = await services.auth.validate(token) if token else None
+    if not principal:
         await websocket.close(
             code=status.WS_1008_POLICY_VIOLATION,
             reason="Invalid or expired bearer token",
@@ -1432,8 +1630,61 @@ async def websocket_endpoint(
         return
 
     await websocket.accept()
+    if services.glasses:
+        websocket.state.glasses = (services.settings.insight_max_characters, {})
     send_lock = asyncio.Lock()
     insight_lock = asyncio.Lock()
+    shadow = services.shadow_for(principal, client_id, session_id)
+    identity = (principal, client_id, session_id)
+    archive = services.archive
+    receipts = {}
+    recent_history = deque(maxlen=16)
+    permitted = bool(archive and archive.allowed(*identity, credential=token))
+    if permitted:
+        archive.warm()
+
+    async def send_archive_card(card, source, method, event_id, current=None):
+        async def authorized():
+            return (
+                await archive.authorized(services, identity, token)
+                and (current is None or current())
+            )
+
+        data = _insight_payload(card, event_id=event_id)
+        return await _send_json(
+            websocket, send_lock, dict(data, memory_source=source, memory_method=method),
+            authorize=authorized,
+        )
+
+    if permitted and services.proactive_history and services.settings.detector_mode == "conversate":
+        async def suggest(event, current):
+            if not current() or interruption(event.text) or services.question_observer.is_question_candidate(
+                event.text, event.language
+            ):
+                return False
+            async def decline(triggered, reason):
+                return False  # Preserve the normal acknowledgement on a miss.
+
+            acknowledged = False
+
+            async def send(card, source, method):
+                nonlocal acknowledged
+                async with insight_lock:
+                    if not current() or not archive.allowed(*identity, credential=token):
+                        return False
+                    await _send_ack(websocket, send_lock, event.event_id, True, "proactive_history")
+                    acknowledged = True
+                    return await send_archive_card(card, source, method, event.event_id, current)
+
+            try:
+                await archive.handle(services, identity, token, event, send, decline,
+                                     receipts, recent_history, proactive=True)
+            except TimeoutError:
+                pass
+            # Don't emit a second acknowledgement if delivery was suppressed.
+            return acknowledged
+
+        websocket.state.suggest_history = suggest
     buffer = TranscriptBuffer(
         services.settings.transcript_max_items,
         services.settings.transcript_window_seconds,
@@ -1442,6 +1693,8 @@ async def websocket_endpoint(
     for prior in await services.memory.recent_transcripts(
         session_id, services.settings.transcript_max_items
     ):
+        if services.editor and interruption(prior.text):
+            continue
         buffer.add(prior)
         language_resolver.observe_final(prior.language)
     for previous_insight in await services.memory.recent_insight_texts(session_id):
@@ -1455,6 +1708,10 @@ async def websocket_endpoint(
             "trigger_model": services.settings.resolved_trigger_model,
             "insight_model": services.settings.resolved_insight_model,
             "pipeline_version": "2.0",
+            "card_editor": services.editor is not None,
+            "clef_enabled": bool(services.editor and services.editor.clef_enabled),
+            **({"explanatory_cues": True} if services.explanatory else {}),
+            "decision_cards": bool(services.editor and services.editor.decision_mode),
             "detector_mode": services.settings.detector_mode,
             "language_policy": services.rules.language_policy,
             "output_language": language_resolver.current,
@@ -1484,7 +1741,8 @@ async def websocket_endpoint(
                 services.settings.topic_observer_debounce_ms
             ),
             "topic_observer_max_candidates": (
-                services.settings.topic_observer_max_candidates
+                1 if services.context_cards
+                else services.settings.topic_observer_max_candidates
             ),
             "topic_observer_card_spacing_seconds": (
                 services.settings.topic_observer_card_spacing_seconds
@@ -1511,6 +1769,11 @@ async def websocket_endpoint(
                 services.settings.web_search_min_confidence
             ),
             "insight_receipts": ["received", "displayed"],
+            **({"glasses": {"max_characters": services.settings.insight_max_characters,
+                             "predictive": services.predictive, "context_seconds": 180}}
+               if services.glasses else {}),
+            **({"semantic_memory": permitted} if archive else {}),
+            **({"proactive_history": True} if hasattr(websocket.state, "suggest_history") else {}),
         }
     )
     partial_worker = PartialInsightWorker(
@@ -1549,6 +1812,21 @@ async def websocket_endpoint(
                     )
                 elif message_type == "insight_receipt":
                     receipt = InsightReceiptMessage.model_validate(payload)
+                    if services.glasses:
+                        _, pending = websocket.state.glasses
+                        entry = pending.get(receipt.insight_id)
+                        if entry and receipt.status not in entry[1]:
+                            entry[1].add(receipt.status)
+                            elapsed = asyncio.get_running_loop().time() - entry[0]
+                            logger.info("Glasses receipt status=%s send_to_ack_ms=%d",
+                                        receipt.status, round(1000 * elapsed))
+                    if receipt.insight_id in receipts:
+                        receipts[receipt.insight_id] = receipt.status
+                        await _send_json(websocket, send_lock, {
+                            "type": "insight_receipt_saved", "insight_id": receipt.insight_id,
+                            "status": receipt.status,
+                        })
+                        continue
                     saved = await services.memory.record_insight_receipt(
                         session_id,
                         receipt.insight_id,
@@ -1586,6 +1864,28 @@ async def websocket_endpoint(
                         transcript.language,
                         is_final=transcript.is_final,
                     )
+                    if archive and historical(transcript.text):
+                        question_worker.cancel_preview()
+                        partial_worker.cancel_pending()
+                        if not transcript.is_final:
+                            await _send_json(websocket, send_lock, {
+                                "type":"ack", "processed":False, "event_id":transcript.event_id,
+                                "reason":"partial", "evaluation_queued":False, "insight_may_follow":False,
+                            })
+                            continue
+                        partial_assembler = PartialTranscriptAssembler()
+                        await services.memory.clear_partial(session_id)
+                        final_worker.observe_transcript()
+
+                        async def send_history(card, source, method):
+                            return await send_archive_card(card, source, method, transcript.event_id)
+
+                        async def acknowledge(triggered, reason):
+                            await _send_ack(websocket, send_lock, transcript.event_id, triggered, reason)
+
+                        await archive.handle(services, identity, token, transcript,
+                                             send_history, acknowledge, receipts, recent_history)
+                        continue
                     await _handle_transcript(
                         websocket,
                         send_lock,
@@ -1600,6 +1900,8 @@ async def websocket_endpoint(
                         session_id,
                         transcript,
                     )
+                    if shadow and transcript.is_final and not interruption(transcript.text):
+                        shadow.submit(transcript.event_id, transcript.timestamp.isoformat(), transcript.text)
                 else:
                     await _send_json(
                         websocket, send_lock, {"type": "error", "code": "unsupported_type"}
@@ -1616,6 +1918,8 @@ async def websocket_endpoint(
         await final_worker.close()
         await topic_worker.close()
         await question_worker.close()
+        if shadow:
+            await shadow.close()
 
 
 async def _handle_transcript(
@@ -1647,6 +1951,8 @@ async def _handle_transcript(
         assembled = partial_assembler.update(transcript)
         await services.memory.update_partial(session_id, assembled)
         if services.settings.detector_mode == "conversate":
+            if services.predictive and services.settings.question_observer_enabled:
+                question_worker.preview(assembled)
             partial_worker.submit(assembled)
         return
 
@@ -1656,6 +1962,9 @@ async def _handle_transcript(
     # partial from the next utterance because the receive loop has not advanced yet.
     await services.memory.store_transcript(session_id, transcript)
     await services.memory.clear_partial(session_id)
+    if services.editor and interruption(transcript.text):
+        await _send_ack(websocket, send_lock, transcript.event_id, False, "background_pitch")
+        return
     buffer.add(transcript)
     if (
         services.settings.question_observer_enabled
@@ -1733,6 +2042,13 @@ async def _process_final_transcript(
     # Partial observations can still produce a timely card, but remain provisional.
     await services.memory.remember_people(session_id, detection.people)
     if not detection.should_trigger:
+        suggest = getattr(getattr(websocket, "state", None), "suggest_history", None)
+        blocked = {"noise_or_sensitive", "duplicate_utterance", "cooldown_low_priority",
+                   "requires_current_or_uncertain_information", "fact_check_outside_stable_knowledge",
+                   "classifier_unavailable", "subject_already_explained"}
+        if (suggest and detection.reason not in blocked and not detection.requires_current_information
+                and await suggest(transcript, source_is_current)):
+            return
         await _send_ack(websocket, send_lock, transcript.event_id, False, detection.reason)
         return
 
@@ -1801,7 +2117,12 @@ async def _process_final_transcript(
         services.settings.insight_max_characters,
     )
 
+    editor = services.editor if not detection.answer_verification else None
+    ticket = await editor.review(session_id, conversation, insight.text, detection.intent) if editor else None
     async with insight_lock:
+        if editor and not await editor.current(session_id, ticket):
+            await _send_ack(websocket, send_lock, transcript.event_id, False, "editor_skip")
+            return
         freshness = services.freshness.validate(
             insight,
             detection,
@@ -1836,6 +2157,7 @@ async def _process_final_transcript(
             send_lock,
             services.memory,
             insight,
+            event_id=transcript.event_id if getattr(services, "explanatory", False) else None,
         )
 
 
@@ -1857,10 +2179,24 @@ def _insight_payload(
 
 
 async def _send_json(
-    websocket: WebSocket, send_lock: asyncio.Lock, payload: dict[str, object]
-) -> None:
+    websocket: WebSocket, send_lock: asyncio.Lock, payload: dict[str, object],
+    *, authorize: Callable[[], Awaitable[bool]] | None = None,
+) -> bool:
     async with send_lock:
+        if authorize is not None and not await authorize():
+            return False
+        profile = getattr(websocket.state, "glasses", None) if isinstance(websocket, WebSocket) else None
+        if profile and payload.get("type") == "insight":
+            limit, pending = profile
+            text = str(payload["text"])
+            if len(text) > limit:
+                text = sanitize_insight_text(text, max_characters=limit)
+                payload = dict(payload, text=text)
+            pending[payload["insight_id"]] = (asyncio.get_running_loop().time(), set())
+            if len(pending) > 128:
+                pending.pop(next(iter(pending)))
         await websocket.send_json(payload)
+        return True
 
 
 async def _deliver_insight(

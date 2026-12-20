@@ -2,6 +2,7 @@ import json
 import re
 
 from app.languages import language_instruction
+from app.context_cards import messages as card_messages
 from app.models import Detection
 from app.ollama import OllamaClient, OllamaError
 from app.rules import technical_term_candidates
@@ -82,6 +83,8 @@ class TopicObserver:
         target_characters: int = 260,
         max_characters: int = 340,
         max_candidates: int = 3,
+        context_cards: bool = False,
+        editor_enabled: bool = False,
     ) -> None:
         self.ollama = ollama
         self.rules_instructions = rules_instructions.strip()
@@ -89,6 +92,10 @@ class TopicObserver:
         self.target_characters = target_characters
         self.max_characters = max_characters
         self.max_candidates = max_candidates
+        self.context_cards = context_cards
+        self.editor_enabled = editor_enabled
+        self.decision_mode = False
+        self.explanatory = False
 
     async def detect(
         self,
@@ -129,6 +136,17 @@ class TopicObserver:
                 self.technical_term_aliases,
             )
         )
+        coverage = """Be especially attentive during AI, software, emerging-technology, science, engineering, business,
+finance, medicine, law, and public-policy discussions. Surface a concise definition or mechanism
+for a newly important acronym, framework, model concept, API, protocol, domain-specific term, or
+specialist phrase before the listener loses the thread. Explanation is a primary proactive behavior:
+do not require a question, an explicit statement of confusion, or multiple mentions when the term
+is central to understanding the current point and has not been explained. When the
+conversation language is not English but the canonical technical term is English, keep that term
+exactly as spoken and write the explanation in the required output language. Do not explain a term
+the speakers have already defined, and do not turn a product or person's name alone into a card."""
+        if self.editor_enabled and not self.explanatory:
+            coverage = "Focus on consequences and decisions rather than introducing terminology."
         prompt = f"""You are the topic observer for smart glasses following a live conversation.
 Unlike an immediate utterance detector, evaluate the ACTIVE TOPIC across the complete recent
 conversation below. Return up to {self.max_candidates} DISTINCT ranked card candidates: useful
@@ -149,15 +167,7 @@ explaining how WorkManager and Doze affect an Android sync test,
 suggesting a payload/type comparison when an integer field fails but a boolean succeeds, or naming
 the relevant API mechanism when a team discusses automating file upload.
 
-Be especially attentive during AI, software, emerging-technology, science, engineering, business,
-finance, medicine, law, and public-policy discussions. Surface a concise definition or mechanism
-for a newly important acronym, framework, model concept, API, protocol, domain-specific term, or
-specialist phrase before the listener loses the thread. Explanation is a primary proactive behavior:
-do not require a question, an explicit statement of confusion, or multiple mentions when the term
-is central to understanding the current point and has not been explained. When the
-conversation language is not English but the canonical technical term is English, keep that term
-exactly as spoken and write the explanation in the required output language. Do not explain a term
-the speakers have already defined, and do not turn a product or person's name alone into a card.
+{coverage}
 
 Use one of these intents when triggered:
 - technical_context: stable background knowledge that makes the active discussion clearer
@@ -242,11 +252,17 @@ Recent active-topic conversation:
 
 Return JSON only using exactly this structure:
 {{"candidates":[{{"should_trigger":true,"confidence":0..1,"reason":"short", "intent":"technical_context|diagnostic_hypothesis|troubleshooting_step|platform_difference|implementation_option|architecture_guidance|tradeoff|mechanism|risk_or_constraint|conversation_recap|definition|concept_link|technical_qualification|fact_check","insight":"finished user-visible card or null for web candidates","people":[],"answer_verification":false,"subject":"canonical subject","topic":"active topic","angle":"specific non-generic angle","source_text":"small exact supporting excerpt","knowledge_scope":"stable|current|personal|uncertain|fictional_context","requires_current_information":bool,"discourse_mode":"conversation|lecture|narration|fiction|unknown"}}]}}"""
+        from app.decisions import decision_anchor, decision_messages
+
+        anchor = decision_anchor(conversation, listener=self.explanatory) if self.decision_mode else ""
+        if anchor:
+            messages = decision_messages(anchor, conversation, language, shown_insights,
+                                         explained_angles, self.max_characters)
+        else:
+            messages = card_messages(prompt, self.context_cards, conversation, self.editor_enabled,
+                                     explain=self.explanatory)
         try:
-            raw = await self.ollama.chat(
-                [{"role": "user", "content": prompt}],
-                json_output=True,
-            )
+            raw = await self.ollama.chat(messages, json_output=True)
             payload = json.loads(raw)
             raw_candidates = payload.get("candidates") if isinstance(payload, dict) else None
             if not isinstance(raw_candidates, list):
@@ -262,9 +278,15 @@ Return JSON only using exactly this structure:
                     continue
                 if not detection.subject or not detection.angle or not detection.source_text:
                     continue
+                if anchor and (detection.intent not in {"tradeoff", "concept_link"}
+                               or detection.source_text not in conversation.splitlines()[-1]
+                               or detection.requires_current_information):
+                    continue
                 if not detection.insight and not detection.requires_current_information:
                     continue
                 if self._requires_sensitive_grounding(detection):
+                    if anchor:
+                        continue
                     detection.requires_current_information = True
                     detection.insight = None
                 accepted.append(detection)

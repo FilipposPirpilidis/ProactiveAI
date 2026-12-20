@@ -104,6 +104,7 @@ class QuestionObserver:
         policy: str,
         handled_questions: tuple[str, ...] = (),
         knowledge_context: str = "",
+        target_turn: int | None = None,
     ) -> Detection:
         numbered_turns = "\n".join(
             f"[{index}] {turn}" for index, turn in enumerate(turns)
@@ -163,6 +164,17 @@ Final turns, oldest to newest:
 
 Return JSON only with exactly this shape:
 {{"should_trigger":bool,"confidence":0..1,"reason":"short","intent":"question|fact_check|none","insight":"finished card or null","people":[],"answer_verification":bool,"answer_status":"none|unanswered|correct|partially_correct|incorrect|unverifiable","question_text":"exact question or null","human_answer":"exact answer or null","subject":"canonical subject or null","topic":"question topic or null","angle":"direct_answer|answer_completion|answer_correction|none","source_text":"supporting excerpt or null","knowledge_scope":"stable|current|personal|uncertain|fictional_context","requires_current_information":bool,"discourse_mode":"conversation|lecture|narration|fiction|unknown"}}"""
+        if target_turn is not None:
+            prompt += (
+                f"\nAssess ONLY the question in final turn [{target_turn}]. "
+                "Use earlier turns only to resolve references. A follow-up comparison is a new "
+                "question: answer the difference, not the previous definition. Copy the exact "
+                "question clause including disfluencies into question_text, without translating it. "
+                "If no objective question is present there, do not trigger. Give a direct, short "
+                "answer in one or two sentences, not commentary on the interview. "
+                "Separate independent concepts, distinguish common behavior from guarantees, "
+                "and prefer a concrete example to an absolute generalization."
+            )
         try:
             raw = await self.ollama.chat(
                 [{"role": "user", "content": prompt}],
@@ -206,6 +218,47 @@ Return JSON only with exactly this shape:
                 confidence=0.5,
                 reason="question_observer_unavailable",
             )
+
+    @classmethod
+    def matches_turn(cls, spoken: str, extracted: str) -> bool:
+        """Allow a quoted question inside a longer turn, not approximate topic overlap."""
+        def words(value: str) -> list[str]:
+            value = re.sub(r"\byou know\b", " ", cls._normalize(value))
+            result: list[str] = []
+            for token in value.split():
+                if token in {"um", "uh", "erm", "εε", "εεε"}:
+                    continue
+                if not result or token != result[-1]:
+                    result.append(token)
+            return result
+
+        # Split before normalization so an extraction cannot invent a boundary
+        # before a qualifier or join words across separate questions.
+        def clauses(value: str) -> list[list[str]]:
+            parts = re.split(r"[?!;;？。]+|\.(?=\s|$)", value)
+            return [tokens for part in parts if (tokens := words(part))]
+
+        questions = clauses(extracted)
+        if not questions:
+            return False
+        source = clauses(spoken)
+        if questions == source:
+            return True
+        if len(questions) != 1:
+            return False
+        question = questions[0]
+        if len(question) < 3 or not cls.is_question_candidate(" ".join(question)):
+            return False
+        for clause in source:
+            if clause[-len(question):] != question:
+                continue
+            # Speaker labels are already stripped by _normalize. Only known
+            # conversational fillers may precede the extracted question.
+            fillers = {"and", "well", "so", "ok", "okay", "και", "λοιπον", "οκ"}
+            if all(token in fillers for token in clause[:-len(question)]):
+                return True
+        return False
+
 
     @staticmethod
     def fingerprint(text: str) -> str:

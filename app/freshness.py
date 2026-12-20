@@ -12,7 +12,9 @@ class FreshnessDecision:
 class InsightFreshnessValidator:
     """Deterministic final gate for model-generated glasses cards."""
 
-    def __init__(self, max_characters: int) -> None:
+    def __init__(self, max_characters: int, context_cards: bool = False, *, explanatory: bool = False) -> None:
+        self.explanatory = explanatory
+        self.context_cards = context_cards
         self.max_characters = max_characters
 
     def validate(
@@ -27,6 +29,10 @@ class InsightFreshnessValidator:
     ) -> FreshnessDecision:
         if not source_is_current:
             return FreshnessDecision(False, "stale_source")
+        if self.explanatory and detection.intent == "fact_check" and not detection.web_grounded:
+            rationale = f"{detection.reason} {detection.angle or ''}".casefold()
+            if any(term in rationale for term in ("asr", "transcription error", "misheard", "misspell", "απομαγνητοφ")):
+                return FreshnessDecision(False, "speculative_transcription_correction")
         if detection.requires_current_information and not detection.web_grounded:
             return FreshnessDecision(False, "current_information_unavailable")
         if (
@@ -60,4 +66,14 @@ class InsightFreshnessValidator:
             return FreshnessDecision(False, "insight_too_long")
         if repeated and detection.intent != "question" and not detection.answer_verification:
             return FreshnessDecision(False, "repeated_insight")
+        if self.context_cards:
+            from app.context_cards import reject_reason
+
+            reason = reject_reason(insight.text, detection.intent, detection.source_text or "")
+            if reason == "unsolicited_definition" and self.explanatory and (
+                detection.knowledge_scope == "stable" or detection.web_grounded
+            ):
+                return FreshnessDecision(True, "fresh")
+            if reason:
+                return FreshnessDecision(False, reason)
         return FreshnessDecision(True, "fresh")
