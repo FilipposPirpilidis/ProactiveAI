@@ -475,6 +475,14 @@ class MemoryEngine:
         texts = await self.recent_insight_texts(session_id, limit=1)
         return texts[0] if texts else None
 
+    async def delivered_cards(self, session_id: str) -> tuple[str, ...]:
+        assert self._db
+        async with self._db.execute(
+            "SELECT text FROM insights WHERE session_id = ? AND delivered_at IS NOT NULL "
+            "ORDER BY delivered_at DESC, rowid DESC LIMIT 10", (session_id,)
+        ) as cursor:
+            return tuple(row[0] for row in reversed(await cursor.fetchall()))
+
     async def recent_insight_texts(self, session_id: str, limit: int = 5) -> list[str]:
         assert self._db
         cursor = await self._db.execute(

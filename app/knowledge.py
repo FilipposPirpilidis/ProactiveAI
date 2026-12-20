@@ -49,7 +49,9 @@ class MarkdownKnowledgeBase:
         max_context_characters: int = 5_000,
         max_file_bytes: int = 1_000_000,
         refresh_seconds: float = 30.0,
+        allow_source=None,
     ) -> None:
+        self.allow_source = allow_source
         self.root_path = Path(root_path)
         self.enabled = enabled
         self.result_limit = result_limit
@@ -175,6 +177,8 @@ class MarkdownKnowledgeBase:
                 resolved = path.resolve()
                 relative = resolved.relative_to(root)
                 if any(part.startswith(".") for part in relative.parts):
+                    continue
+                if self.allow_source and not self.allow_source(relative):
                     continue
                 if resolved.stat().st_size > self.max_file_bytes:
                     continue

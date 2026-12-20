@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 
 from app.calculations import calculate_spoken_expression
 from app.languages import language_instruction
+from app.context_cards import messages as card_messages
 from app.models import Detection
 from app.ollama import OllamaClient, OllamaError
 from app.rules import technical_term_candidates
@@ -52,6 +53,10 @@ class ProactiveDetector:
         rules_instructions: str = "",
         technical_term_aliases: dict[str, list[str]] | None = None,
     ) -> None:
+        self.context_cards = False
+        self.editor_enabled = False
+        self.decision_mode = False
+        self.explanatory = False
         self.ollama = ollama
         self.mode = mode
         self.threshold = threshold
@@ -96,8 +101,13 @@ class ProactiveDetector:
         self._last_trigger[session_id] = (datetime.now(timezone.utc), normalized)
 
     def is_repeated_insight(self, session_id: str, text: str) -> bool:
+        from app.context_cards import headings
+
         terms = self._content_terms(text)
+        titles = headings(text) if self.context_cards and not self.editor_enabled else set()
         for previous in self._recent_insights.get(session_id, ()):
+            if titles and titles.intersection(headings(previous)):
+                return True
             previous_terms = self._content_terms(previous)
             shared = len(terms & previous_terms)
             overlap = shared / max(1, min(len(terms), len(previous_terms)))
@@ -430,8 +440,27 @@ class ProactiveDetector:
             + conversation
         )
         try:
-            raw = await self.ollama.chat([{"role": "user", "content": prompt}], json_output=True)
+            from app.decisions import decision_anchor
+
+            choice = self.decision_mode and decision_anchor(
+                latest_utterance if self.explanatory else conversation, listener=self.explanatory
+            )
+            messages = card_messages(prompt, self.context_cards, conversation, self.editor_enabled,
+                                     explain=self.explanatory and not choice)
+            if choice:
+                messages[0]["content"] += (
+                    "\nFor a live decision, only trigger on a fresh material distinction. "
+                    "Never introduce a definition unless the latest utterance asks for it. "
+                    "Preserve direct questions, corrections, safety and evidence rules."
+                )
+            raw = await self.ollama.chat(messages, json_output=True)
             detection = Detection.model_validate(json.loads(raw))
+            if choice and detection.intent == "definition" and not re.search(
+                r"\b(what is|what does|define|meaning of|τι είναι|τι σημαίνει|εξήγησέ|εξήγησε|ορισμός)\b",
+                latest_utterance, re.I,
+            ):
+                detection.should_trigger = False
+                detection.reason = "decision_not_glossary"
             # Enforce the v2 boundary even if a model ignores the prompt and
             # attempts to generate a card in the trigger response.
             detection.insight = None
